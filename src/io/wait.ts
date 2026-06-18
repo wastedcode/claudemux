@@ -127,7 +127,10 @@ export async function waitForOutcome(
     // if a readable transcript never yields the reply the CONSUMER's patience
     // bounds it (budget-exceeded), never a library-invented timeout — "time is the
     // policy's." In-process the same observer already cached the record, so the
-    // gate is a no-op; it only pays on the cross-process race.
+    // gate is a no-op; it only pays on the cross-process race. Its read-side
+    // complement (for a separate process that rebuilds the observer cold and reads
+    // before the first flush) is `SessionObserver.settleFirstRecords` — ADR 0009;
+    // keep the two in step if you touch either.
     const paneDone = belief.state === "idle" && (hookDone || armed);
     const replyOnDisk = belief.transcriptCount === 0 || belief.lastMessageRole === "assistant";
     if (paneDone && replyOnDisk) {

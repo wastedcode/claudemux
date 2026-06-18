@@ -155,6 +155,30 @@ describe("SessionObserver — incremental belief + thread, hook-resolved transcr
       expect(elapsed).toBeLessThan(1_500); // then gave up — bounded, no hang
       expect(obs.thread().messages.length).toBe(0); // honest empty, not invented records
     });
+
+    // The exhausted-latch (ADR 0009). A locatable-but-NEVER-flushing session — a
+    // crashed/slow resume, an adopt-miss locate, a read before the first turn —
+    // must spend the budget at most ONCE. Without the exhausted latch every later
+    // settle re-pays the full budget, so a daemon polling recover()→turnComplete
+    // would stall the budget on EVERY call against exactly the unhealthy session.
+    it("never re-pays the budget: a never-flushing session settles once, then no-ops", async () => {
+      writeFileSync(
+        rv,
+        `1700000001.0 {"hook_event_name":"SessionStart","transcript_path":"${tx}"}\n`,
+      );
+      const obs = new SessionObserver({ agent: claude, rendezvousPath: rv });
+
+      const t0 = Date.now();
+      await obs.settleFirstRecords(500); // first call spends the budget (file never appears)
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(450);
+
+      // The latch now holds even though NO record was ever seen: the SECOND call
+      // returns immediately instead of re-polling the budget (the flag-A fix).
+      const t1 = Date.now();
+      await obs.settleFirstRecords(500);
+      expect(Date.now() - t1).toBeLessThan(SETTLE_POLL_MS_FLOOR);
+      expect(obs.thread().messages.length).toBe(0); // still honest empty
+    });
   });
 });
 

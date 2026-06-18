@@ -281,6 +281,36 @@ describe("send() → cursor anchoring", () => {
     expect(elapsed).toBeLessThan(6_500); // …but NOT the extra 3s of the extended window
   });
 
+  it("Fix #2: an absent-forever transcript polls the FULL extended window, then gives up (bounded)", async () => {
+    // The write-side analogue of the read-side budget-exhaustion test
+    // (session-observer.test.ts): the file is addressable-but-absent for the
+    // ENTIRE extended window (it never appears), so the extension engages fully —
+    // and must still TERMINATE at the 24-poll cap and return the sentinel, never
+    // hang. Pane is `working` (not the `unknown` draft), so send() skips the
+    // lost-Enter recovery and we measure the pure extended anchor.
+    rmSync(tx); // absent the whole time → transcriptAddressableButAbsent() stays true
+    const working: Backend = {
+      ...noopBackend(),
+      capture: async () => "✶ Working… (esc to interrupt)",
+    };
+    const h = makeHandle({
+      backend: working, // never writes a record; the file is never created
+      agent: agent(),
+      namespace: "claudemux",
+      name: "t",
+      agentSessionId: "id",
+    });
+    const t0 = Date.now();
+    expect(await h.send("never lands")).toBe(DELIVERY_UNCONFIRMED);
+    const elapsed = Date.now() - t0;
+    // The extension DID engage (file absent throughout): the full 24-poll/6s
+    // window ran on top of the ~1.5–2s paste/baseline overhead — well past the
+    // present-file control's 3s ceiling. Proves the cap is honoured (a bounded
+    // give-up, no hang) and that an absent file is what unlocks the extension.
+    expect(elapsed).toBeGreaterThanOrEqual(5_900); // the full extended window ran
+    expect(elapsed).toBeLessThan(11_000); // …and it terminated — never hung
+  });
+
   it("returns the DELIVERY_UNCONFIRMED sentinel when no user record appears (not a count)", async () => {
     const h = makeHandle({
       backend: noopBackend(),

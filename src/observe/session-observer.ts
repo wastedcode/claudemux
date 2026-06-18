@@ -6,19 +6,24 @@ import { TailReader } from "./incremental.js";
 import { type Belief, believe } from "./observer.js";
 
 /**
- * The one-time first-flush settle budget (Fix #1). claude defers the first
- * `<id>.jsonl` write for a fresh session until after boot + first-turn
- * processing, and MCP/tool startup (loading the server + tool schemas) pushes
- * that first flush past the send/anchor window — measured 3–9 s under
- * contention. Because `messagesSince`/`turnComplete` are only called AFTER
- * `wait()→completed` (the documented contract), a read that finds the transcript
- * still absent is reading the records too early: this bounded poll waits for the
- * records `completed` already implies exist. Latched to run at most once, so a
- * live / already-flushed session pays nothing.
+ * The one-time budget for tolerating a LATE first transcript flush — the single
+ * source of truth shared by both seams that wait for it: the read-side
+ * {@link SessionObserver.settleFirstRecords} here, and the write-side
+ * `anchorOwnTurn` extension in `handle.ts` (which derives its extended poll count
+ * from this constant, so the two can never drift). See ADR 0009.
+ *
+ * claude defers the first `<id>.jsonl` write for a fresh session until after boot
+ * + first-turn processing, and MCP/tool startup (loading the server + tool
+ * schemas) pushes that first flush past the send/anchor window — measured 3–9 s
+ * under contention. Because `messagesSince`/`turnComplete` are only called AFTER
+ * `wait()→completed` (the documented contract) and `wait()` itself burns
+ * wall-clock before returning, the EFFECTIVE settle deadline is read-time + this
+ * budget — comfortably past the 9 s tail measured from spawn. A present /
+ * already-flushed session finds its records on the first poll and pays nothing.
  */
-const FIRST_FLUSH_SETTLE_MS = 5_000;
-/** Poll cadence for the first-flush settle — matches the anchor poll. */
-const SETTLE_POLL_MS = 250;
+export const FIRST_FLUSH_BUDGET_MS = 6_000;
+/** Poll cadence for the first-flush settle — matches `handle.ts`'s anchor poll. */
+const FIRST_FLUSH_POLL_MS = 250;
 
 /**
  * The per-session stateful read core — the single owner of "what's true" with
@@ -44,10 +49,15 @@ export class SessionObserver {
   #messages: Message[] = [];
   #parentOf = new Map<string, string | undefined>();
   #txPath: string | undefined; // memoized once resolved
-  // Latch for the one-time first-flush settle (Fix #1): once ANY record has been
-  // read, the late-flush race is over for this session's lifetime and the settle
-  // never runs again — a live session pays nothing.
+  // Latches for the one-time first-flush settle (ADR 0009). `#sawRecords` is the
+  // SUCCESS guard — once any record has been read the late-flush race is over and
+  // the settle never runs again (a live session pays nothing). `#firstFlushSettled`
+  // is the EXHAUSTED guard — once the budget has been spent once without the file
+  // appearing, never block again either: a locatable-but-never-flushing session (a
+  // crashed/slow resume, an adopt-miss locate, a read before the first turn) must
+  // not re-pay the full budget on every messagesSince/turnComplete call.
   #sawRecords = false;
+  #firstFlushSettled = false;
 
   constructor(o: { agent: AgentDef; rendezvousPath?: string; agentSessionId?: string }) {
     this.#agent = o.agent;
@@ -151,7 +161,7 @@ export class SessionObserver {
   }
 
   /**
-   * One-time bounded settle for a delayed first transcript flush (Fix #1). Run
+   * One-time bounded settle for a delayed first transcript flush (ADR 0009). Run
    * BEFORE the first `thread()`-backed read of a session: if no record has been
    * seen yet, poll up to `budgetMs` for the first records to land on disk. A
    * session whose transcript is already present/flushed returns on the first
@@ -160,15 +170,32 @@ export class SessionObserver {
    * first flush — the file simply not yet written when the caller (correctly,
    * post-`wait()→completed`) reads — into the records the contract owes, without
    * changing ordering or returning more than the transcript holds.
+   *
+   * The read-side complement of `wait()`'s cross-process flush gate (`io/wait.ts`,
+   * the `replyOnDisk` check): that gate holds `completed` until the reply is on
+   * disk for the SAME-process observer, but a separate CLI process rebuilds the
+   * observer cold and can still read before the flush — this settle closes that
+   * residual window. Bounded once — on success (`#sawRecords`) AND on exhaustion
+   * (`#firstFlushSettled`) — so a never-flushing session never re-waits.
    */
-  async settleFirstRecords(budgetMs: number = FIRST_FLUSH_SETTLE_MS): Promise<void> {
-    if (this.#sawRecords) return; // already past the first flush — pay nothing
+  async settleFirstRecords(budgetMs: number = FIRST_FLUSH_BUDGET_MS): Promise<void> {
+    // Past the first flush (records seen), or already spent the budget once.
+    if (this.#sawRecords || this.#firstFlushSettled) return;
     const deadline = Date.now() + budgetMs;
     for (;;) {
       this.#refreshEdges(); // re-resolve the hook-reported path on the way in
-      this.#refreshTranscript();
-      if (this.#sawRecords || Date.now() >= deadline) return;
-      await sleep(SETTLE_POLL_MS);
+      this.#refreshTranscript(); // sets #sawRecords the moment the first records land
+      if (this.#sawRecords) return;
+      if (Date.now() >= deadline) {
+        // Budget spent and still nothing on disk. Latch so every later call is a
+        // no-op: a subsequent messagesSince/turnComplete still re-reads the file
+        // (via thread()) and surfaces records that land later — it just never
+        // BLOCKS for the full budget again. Bounds the unhealthy-session path
+        // (the daemon recover()→turnComplete loop against a crashed/slow resume).
+        this.#firstFlushSettled = true;
+        return;
+      }
+      await sleep(FIRST_FLUSH_POLL_MS);
     }
   }
 

@@ -7,7 +7,7 @@ import { sendOnce, submitOnce } from "../io/send.js";
 import { stabilize } from "../io/stabilize.js";
 import { waitForOutcome } from "../io/wait.js";
 import type { Belief } from "../observe/observer.js";
-import { SessionObserver } from "../observe/session-observer.js";
+import { FIRST_FLUSH_BUDGET_MS, SessionObserver } from "../observe/session-observer.js";
 import { classify } from "../state/classifier.js";
 import type {
   BackendCommandEvent,
@@ -156,10 +156,11 @@ export function makeHandle(deps: HandleDeps): SessionHandle {
     messagesSince: (cursor) =>
       mutex.run(async () => {
         if (!observer.transcriptLocatable()) throw new TranscriptUnlocatable(deps.name);
-        // Fix #1: tolerate a delayed first transcript flush. A locatable session
+        // Tolerate a delayed first transcript flush (ADR 0009): a locatable session
         // whose first `<id>.jsonl` write is still in flight (MCP/tool startup under
         // load) reads empty today; settle once for the records `wait()→completed`
-        // already implies exist. No-op once any record has been seen.
+        // already implies exist. No-op once any record has been seen — or once the
+        // budget has been spent once on a never-flushing session.
         await observer.settleFirstRecords();
         return messagesSince(observer, cursor);
       }),
@@ -304,21 +305,23 @@ function descendantsOf(
   });
 }
 
+const ANCHOR_POLL_MS = 250;
 const ANCHOR_POLLS = 12;
-// Fix #2: when the transcript file is addressable-but-absent (claude hasn't
-// written its first `<id>.jsonl` bytes yet — the MCP/tool late-first-flush
-// signature), let anchorOwnTurn keep polling out to this longer budget (24 ×
-// 250ms = 6s) instead of giving up to DELIVERY_UNCONFIRMED at 3s. A normal
-// session whose file is already present is never extended — it keeps the exact
-// 12-poll/3s behaviour — because the extension only applies while the file is
-// genuinely missing. If it never appears, the sentinel is still the honest
-// answer (and Fix #1 restores the mirror on the later read).
-const FIRST_FLUSH_ANCHOR_POLLS = 24;
+// When the transcript file is addressable-but-absent (claude hasn't written its
+// first `<id>.jsonl` bytes yet — the MCP/tool late-first-flush signature), let
+// anchorOwnTurn keep polling out to this longer budget instead of giving up to
+// DELIVERY_UNCONFIRMED at the base 3s window. Derived from the ONE shared
+// first-flush budget (ADR 0009) so the write-anchor and read-settle seams can
+// never drift apart: 6000ms / 250ms = 24 polls. A normal session whose file is
+// already present is never extended — it keeps the exact 12-poll/3s behaviour —
+// because the extension only applies while the file is genuinely missing. If it
+// never appears, the sentinel is still the honest answer (and the read-side
+// settleFirstRecords restores the mirror on the later read).
+const FIRST_FLUSH_ANCHOR_POLLS = Math.ceil(FIRST_FLUSH_BUDGET_MS / ANCHOR_POLL_MS);
 // The post-recovery re-anchor is shorter: a lost-Enter record appears within a
 // poll or two of the retry Enter, so a true non-delivery still reports promptly
 // rather than paying a second full anchor window.
 const RETRY_ANCHOR_POLLS = 8;
-const ANCHOR_POLL_MS = 250;
 /** Collapse whitespace so a reflowed/echoed prompt still matches. */
 const squash = (s: string): string => s.replace(/\s+/g, " ").trim();
 
@@ -334,8 +337,8 @@ async function anchorOwnTurn(
   polls: number = ANCHOR_POLLS,
 ): Promise<string | undefined> {
   const needle = squash(text).slice(0, 80); // prefix tolerates echo reflow / truncation
-  // Fix #2: the absolute attempt cap. Past the base `polls`, keep polling out to
-  // the extended budget ONLY while the transcript file is addressable-but-absent
+  // The absolute attempt cap (ADR 0009). Past the base `polls`, keep polling out
+  // to the extended budget ONLY while the transcript file is addressable-but-absent
   // (claude's first flush hasn't landed — the MCP/tool late-flush signature). A
   // session whose file is already present never crosses `polls`, so it keeps the
   // exact original window byte-for-byte. The extension applies only to the FULL
