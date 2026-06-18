@@ -1,7 +1,29 @@
+import { existsSync } from "node:fs";
 import type { AgentDef, HookEdge } from "../agents/types.js";
 import type { Message, State } from "../types.js";
+import { sleep } from "../util/sleep.js";
 import { TailReader } from "./incremental.js";
 import { type Belief, believe } from "./observer.js";
+
+/**
+ * The one-time budget for tolerating a LATE first transcript flush — the single
+ * source of truth shared by both seams that wait for it: the read-side
+ * {@link SessionObserver.settleFirstRecords} here, and the write-side
+ * `anchorOwnTurn` extension in `handle.ts` (which derives its extended poll count
+ * from this constant, so the two can never drift). See ADR 0009.
+ *
+ * claude defers the first `<id>.jsonl` write for a fresh session until after boot
+ * + first-turn processing, and MCP/tool startup (loading the server + tool
+ * schemas) pushes that first flush past the send/anchor window — measured 3–9 s
+ * under contention. Because `messagesSince`/`turnComplete` are only called AFTER
+ * `wait()→completed` (the documented contract) and `wait()` itself burns
+ * wall-clock before returning, the EFFECTIVE settle deadline is read-time + this
+ * budget — comfortably past the 9 s tail measured from spawn. A present /
+ * already-flushed session finds its records on the first poll and pays nothing.
+ */
+export const FIRST_FLUSH_BUDGET_MS = 6_000;
+/** Poll cadence for the first-flush settle — matches `handle.ts`'s anchor poll. */
+const FIRST_FLUSH_POLL_MS = 250;
 
 /**
  * The per-session stateful read core — the single owner of "what's true" with
@@ -27,6 +49,15 @@ export class SessionObserver {
   #messages: Message[] = [];
   #parentOf = new Map<string, string | undefined>();
   #txPath: string | undefined; // memoized once resolved
+  // Latches for the one-time first-flush settle (ADR 0009). `#sawRecords` is the
+  // SUCCESS guard — once any record has been read the late-flush race is over and
+  // the settle never runs again (a live session pays nothing). `#firstFlushSettled`
+  // is the EXHAUSTED guard — once the budget has been spent once without the file
+  // appearing, never block again either: a locatable-but-never-flushing session (a
+  // crashed/slow resume, an adopt-miss locate, a read before the first turn) must
+  // not re-pay the full budget on every messagesSince/turnComplete call.
+  #sawRecords = false;
+  #firstFlushSettled = false;
 
   constructor(o: { agent: AgentDef; rendezvousPath?: string; agentSessionId?: string }) {
     this.#agent = o.agent;
@@ -84,6 +115,7 @@ export class SessionObserver {
       const e = transcript.parseEdge?.(line);
       if (e !== null && e !== undefined) this.#parentOf.set(e.id, e.parentId);
     }
+    if (this.#messages.length > 0) this.#sawRecords = true;
   }
 
   /**
@@ -126,5 +158,62 @@ export class SessionObserver {
     this.#refreshEdges(); // so the hook transcript-path is preferred on a first read
     this.#refreshTranscript();
     return { messages: this.#messages, parentOf: this.#parentOf };
+  }
+
+  /**
+   * One-time bounded settle for a delayed first transcript flush (ADR 0009). Run
+   * BEFORE the first `thread()`-backed read of a session: if no record has been
+   * seen yet, poll up to `budgetMs` for the first records to land on disk. A
+   * session whose transcript is already present/flushed returns on the first
+   * iteration (no added latency), and once any record has been seen the latch
+   * makes every later call a no-op. This converts an empty read caused by a late
+   * first flush — the file simply not yet written when the caller (correctly,
+   * post-`wait()→completed`) reads — into the records the contract owes, without
+   * changing ordering or returning more than the transcript holds.
+   *
+   * The read-side complement of `wait()`'s cross-process flush gate (`io/wait.ts`,
+   * the `replyOnDisk` check): that gate holds `completed` until the reply is on
+   * disk for the SAME-process observer, but a separate CLI process rebuilds the
+   * observer cold and can still read before the flush — this settle closes that
+   * residual window. Bounded once — on success (`#sawRecords`) AND on exhaustion
+   * (`#firstFlushSettled`) — so a never-flushing session never re-waits.
+   */
+  async settleFirstRecords(budgetMs: number = FIRST_FLUSH_BUDGET_MS): Promise<void> {
+    // Past the first flush (records seen), or already spent the budget once.
+    if (this.#sawRecords || this.#firstFlushSettled) return;
+    const deadline = Date.now() + budgetMs;
+    for (;;) {
+      this.#refreshEdges(); // re-resolve the hook-reported path on the way in
+      this.#refreshTranscript(); // sets #sawRecords the moment the first records land
+      if (this.#sawRecords) return;
+      if (Date.now() >= deadline) {
+        // Budget spent and still nothing on disk. Latch so every later call is a
+        // no-op: a subsequent messagesSince/turnComplete still re-reads the file
+        // (via thread()) and surfaces records that land later — it just never
+        // BLOCKS for the full budget again. Bounds the unhealthy-session path
+        // (the daemon recover()→turnComplete loop against a crashed/slow resume).
+        this.#firstFlushSettled = true;
+        return;
+      }
+      await sleep(FIRST_FLUSH_POLL_MS);
+    }
+  }
+
+  /**
+   * Is the transcript **addressable** (we know where it lives) but the file is
+   * **not yet on disk** (Fix #2)? This is the late-first-flush signature: the hook
+   * channel named the path or we hold an id to locate by, yet no `<id>.jsonl`
+   * exists — claude hasn't written its first bytes. Distinct from
+   * {@link transcriptLocatable} (addressability alone) so `anchorOwnTurn` can tell
+   * "the file isn't created yet" (keep waiting) from "the file exists but my
+   * record isn't in it yet" (the normal flush trail). Returns `false` when the
+   * file is present (so a normal session keeps its exact anchor behaviour) or when
+   * the transcript is unaddressable.
+   */
+  transcriptAddressableButAbsent(): boolean {
+    this.#refreshEdges(); // a hook edge may have just reported the path
+    const path = this.#resolveTxPath();
+    if (path === undefined) return false;
+    return !existsSync(path);
   }
 }

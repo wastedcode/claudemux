@@ -220,6 +220,97 @@ describe("send() → cursor anchoring", () => {
     expect(await h.send("hello world")).toBe("own-1"); // the user record's id, not "0"
   });
 
+  it("Fix #2: anchors a real cursor when the first flush is LATE (file absent-then-present)", async () => {
+    // The MCP/tool late-first-flush signature: the user record is NOT on disk when
+    // send() returns from paste — the file does not exist yet. It appears after a
+    // few poll cadences (here ~900ms). Today anchorOwnTurn gives up at the 3s/12-poll
+    // window… but the file is absent, so Fix #2's extended budget keeps polling and
+    // anchors the real id instead of DELIVERY_UNCONFIRMED.
+    rmSync(tx); // start with NO transcript file (the absent-but-addressable state)
+    const recording: Backend = {
+      ...noopBackend(),
+      send: async (_ref, payload: SendPayload) => {
+        if (payload.kind === "paste") {
+          // The first flush lands ~900ms after the send — past a couple of polls,
+          // simulating claude deferring the write while the MCP server boots.
+          setTimeout(() => {
+            writeFileSync(tx, `${userRec("own-late", null, payload.text)}\n`);
+          }, 900);
+        }
+      },
+    };
+    const h = makeHandle({
+      backend: recording,
+      agent: agent(),
+      namespace: "claudemux",
+      name: "t",
+      agentSessionId: "id",
+    });
+    expect(await h.send("hello from a tool session")).toBe("own-late"); // real cursor, NOT the sentinel
+  });
+
+  it("Fix #2: a present-from-t0 transcript keeps the ORIGINAL 3s window (extension never engages)", async () => {
+    // The file EXISTS (size 0) but our record never appears — the honest
+    // non-delivery case. The pane shows the WORKING spinner (not the `unknown`
+    // draft), so send() skips the lost-Enter recovery and we isolate the pure
+    // anchor window. Because the file is present, transcriptAddressableButAbsent()
+    // is false and the extended budget never engages: the anchor gives up at the
+    // original 12 polls (3.0s), NOT the extended 24 (6.0s). This is the sharp
+    // zero-blast-radius control for the anchor — a present-file session is
+    // byte-for-byte unchanged.
+    const working: Backend = {
+      ...noopBackend(),
+      capture: async () => "✶ Working… (esc to interrupt)",
+    };
+    const h = makeHandle({
+      backend: working, // never writes a record; pane is `working`, not `unknown`
+      agent: agent(),
+      namespace: "claudemux",
+      name: "t",
+      agentSessionId: "id",
+    });
+    const t0 = Date.now();
+    expect(await h.send("never lands")).toBe(DELIVERY_UNCONFIRMED);
+    const elapsed = Date.now() - t0;
+    // send() carries a fixed paste/baseline-stabilize overhead (~1.5–2s, unchanged
+    // by this fix) plus the anchor window. The base anchor is 12×250=3.0s; the
+    // EXTENDED window would add 12 more polls = +3.0s. Asserting the total stays
+    // well under base+extension proves the extension did NOT engage on a
+    // present-file session — the sharp zero-blast-radius bound for the anchor.
+    expect(elapsed).toBeGreaterThanOrEqual(2_900); // it DID poll the full base window
+    expect(elapsed).toBeLessThan(6_500); // …but NOT the extra 3s of the extended window
+  });
+
+  it("Fix #2: an absent-forever transcript polls the FULL extended window, then gives up (bounded)", async () => {
+    // The write-side analogue of the read-side budget-exhaustion test
+    // (session-observer.test.ts): the file is addressable-but-absent for the
+    // ENTIRE extended window (it never appears), so the extension engages fully —
+    // and must still TERMINATE at the 24-poll cap and return the sentinel, never
+    // hang. Pane is `working` (not the `unknown` draft), so send() skips the
+    // lost-Enter recovery and we measure the pure extended anchor.
+    rmSync(tx); // absent the whole time → transcriptAddressableButAbsent() stays true
+    const working: Backend = {
+      ...noopBackend(),
+      capture: async () => "✶ Working… (esc to interrupt)",
+    };
+    const h = makeHandle({
+      backend: working, // never writes a record; the file is never created
+      agent: agent(),
+      namespace: "claudemux",
+      name: "t",
+      agentSessionId: "id",
+    });
+    const t0 = Date.now();
+    expect(await h.send("never lands")).toBe(DELIVERY_UNCONFIRMED);
+    const elapsed = Date.now() - t0;
+    // The extension DID engage (file absent throughout): the full 24-poll/6s
+    // window ran on top of the ~1.5–2s paste/baseline overhead — well past the
+    // present-file control's 3s ceiling. Proves the cap is honoured (a bounded
+    // give-up, no hang) and that an absent file is what unlocks the extension.
+    expect(elapsed).toBeGreaterThanOrEqual(5_900); // the full extended window ran
+    expect(elapsed).toBeLessThan(11_000); // …and it terminated — never hung
+  });
+
   it("returns the DELIVERY_UNCONFIRMED sentinel when no user record appears (not a count)", async () => {
     const h = makeHandle({
       backend: noopBackend(),
