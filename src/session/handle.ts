@@ -156,11 +156,17 @@ export function makeHandle(deps: HandleDeps): SessionHandle {
     messagesSince: (cursor) =>
       mutex.run(async () => {
         if (!observer.transcriptLocatable()) throw new TranscriptUnlocatable(deps.name);
+        // Fix #1: tolerate a delayed first transcript flush. A locatable session
+        // whose first `<id>.jsonl` write is still in flight (MCP/tool startup under
+        // load) reads empty today; settle once for the records `wait()→completed`
+        // already implies exist. No-op once any record has been seen.
+        await observer.settleFirstRecords();
         return messagesSince(observer, cursor);
       }),
     turnComplete: (cursor) =>
       mutex.run(async () => {
         if (!observer.transcriptLocatable()) throw new TranscriptUnlocatable(deps.name);
+        await observer.settleFirstRecords();
         return messagesSince(observer, cursor).some((m) => m.role === "assistant");
       }),
     progress: () =>
@@ -299,6 +305,15 @@ function descendantsOf(
 }
 
 const ANCHOR_POLLS = 12;
+// Fix #2: when the transcript file is addressable-but-absent (claude hasn't
+// written its first `<id>.jsonl` bytes yet — the MCP/tool late-first-flush
+// signature), let anchorOwnTurn keep polling out to this longer budget (24 ×
+// 250ms = 6s) instead of giving up to DELIVERY_UNCONFIRMED at 3s. A normal
+// session whose file is already present is never extended — it keeps the exact
+// 12-poll/3s behaviour — because the extension only applies while the file is
+// genuinely missing. If it never appears, the sentinel is still the honest
+// answer (and Fix #1 restores the mirror on the later read).
+const FIRST_FLUSH_ANCHOR_POLLS = 24;
 // The post-recovery re-anchor is shorter: a lost-Enter record appears within a
 // poll or two of the retry Enter, so a true non-delivery still reports promptly
 // rather than paying a second full anchor window.
@@ -319,13 +334,24 @@ async function anchorOwnTurn(
   polls: number = ANCHOR_POLLS,
 ): Promise<string | undefined> {
   const needle = squash(text).slice(0, 80); // prefix tolerates echo reflow / truncation
-  for (let attempt = 0; attempt < polls; attempt++) {
+  // Fix #2: the absolute attempt cap. Past the base `polls`, keep polling out to
+  // the extended budget ONLY while the transcript file is addressable-but-absent
+  // (claude's first flush hasn't landed — the MCP/tool late-flush signature). A
+  // session whose file is already present never crosses `polls`, so it keeps the
+  // exact original window byte-for-byte. The extension applies only to the FULL
+  // first-turn anchor, not the shorter lost-Enter retry (which must report
+  // promptly), so it is gated on `polls === ANCHOR_POLLS`.
+  const maxPolls = polls === ANCHOR_POLLS ? FIRST_FLUSH_ANCHOR_POLLS : polls;
+  for (let attempt = 0; attempt < maxPolls; attempt++) {
     const msgs = observer.thread().messages;
     for (let i = msgs.length - 1; i >= 0; i--) {
       const m = msgs[i];
       if (m === undefined || m.role !== "user" || beforeIds.has(m.id)) continue;
       if (m.parts.some((p) => p.kind === "text" && squash(p.text).includes(needle))) return m.id;
     }
+    // Once the base budget is spent, give up UNLESS the file is still missing — the
+    // late-first-flush case is the only one worth waiting longer for.
+    if (attempt + 1 >= polls && !observer.transcriptAddressableButAbsent()) break;
     await sleep(ANCHOR_POLL_MS);
   }
   return undefined;

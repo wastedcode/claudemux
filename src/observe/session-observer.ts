@@ -1,7 +1,24 @@
+import { existsSync } from "node:fs";
 import type { AgentDef, HookEdge } from "../agents/types.js";
 import type { Message, State } from "../types.js";
+import { sleep } from "../util/sleep.js";
 import { TailReader } from "./incremental.js";
 import { type Belief, believe } from "./observer.js";
+
+/**
+ * The one-time first-flush settle budget (Fix #1). claude defers the first
+ * `<id>.jsonl` write for a fresh session until after boot + first-turn
+ * processing, and MCP/tool startup (loading the server + tool schemas) pushes
+ * that first flush past the send/anchor window — measured 3–9 s under
+ * contention. Because `messagesSince`/`turnComplete` are only called AFTER
+ * `wait()→completed` (the documented contract), a read that finds the transcript
+ * still absent is reading the records too early: this bounded poll waits for the
+ * records `completed` already implies exist. Latched to run at most once, so a
+ * live / already-flushed session pays nothing.
+ */
+const FIRST_FLUSH_SETTLE_MS = 5_000;
+/** Poll cadence for the first-flush settle — matches the anchor poll. */
+const SETTLE_POLL_MS = 250;
 
 /**
  * The per-session stateful read core — the single owner of "what's true" with
@@ -27,6 +44,10 @@ export class SessionObserver {
   #messages: Message[] = [];
   #parentOf = new Map<string, string | undefined>();
   #txPath: string | undefined; // memoized once resolved
+  // Latch for the one-time first-flush settle (Fix #1): once ANY record has been
+  // read, the late-flush race is over for this session's lifetime and the settle
+  // never runs again — a live session pays nothing.
+  #sawRecords = false;
 
   constructor(o: { agent: AgentDef; rendezvousPath?: string; agentSessionId?: string }) {
     this.#agent = o.agent;
@@ -84,6 +105,7 @@ export class SessionObserver {
       const e = transcript.parseEdge?.(line);
       if (e !== null && e !== undefined) this.#parentOf.set(e.id, e.parentId);
     }
+    if (this.#messages.length > 0) this.#sawRecords = true;
   }
 
   /**
@@ -126,5 +148,45 @@ export class SessionObserver {
     this.#refreshEdges(); // so the hook transcript-path is preferred on a first read
     this.#refreshTranscript();
     return { messages: this.#messages, parentOf: this.#parentOf };
+  }
+
+  /**
+   * One-time bounded settle for a delayed first transcript flush (Fix #1). Run
+   * BEFORE the first `thread()`-backed read of a session: if no record has been
+   * seen yet, poll up to `budgetMs` for the first records to land on disk. A
+   * session whose transcript is already present/flushed returns on the first
+   * iteration (no added latency), and once any record has been seen the latch
+   * makes every later call a no-op. This converts an empty read caused by a late
+   * first flush — the file simply not yet written when the caller (correctly,
+   * post-`wait()→completed`) reads — into the records the contract owes, without
+   * changing ordering or returning more than the transcript holds.
+   */
+  async settleFirstRecords(budgetMs: number = FIRST_FLUSH_SETTLE_MS): Promise<void> {
+    if (this.#sawRecords) return; // already past the first flush — pay nothing
+    const deadline = Date.now() + budgetMs;
+    for (;;) {
+      this.#refreshEdges(); // re-resolve the hook-reported path on the way in
+      this.#refreshTranscript();
+      if (this.#sawRecords || Date.now() >= deadline) return;
+      await sleep(SETTLE_POLL_MS);
+    }
+  }
+
+  /**
+   * Is the transcript **addressable** (we know where it lives) but the file is
+   * **not yet on disk** (Fix #2)? This is the late-first-flush signature: the hook
+   * channel named the path or we hold an id to locate by, yet no `<id>.jsonl`
+   * exists — claude hasn't written its first bytes. Distinct from
+   * {@link transcriptLocatable} (addressability alone) so `anchorOwnTurn` can tell
+   * "the file isn't created yet" (keep waiting) from "the file exists but my
+   * record isn't in it yet" (the normal flush trail). Returns `false` when the
+   * file is present (so a normal session keeps its exact anchor behaviour) or when
+   * the transcript is unaddressable.
+   */
+  transcriptAddressableButAbsent(): boolean {
+    this.#refreshEdges(); // a hook edge may have just reported the path
+    const path = this.#resolveTxPath();
+    if (path === undefined) return false;
+    return !existsSync(path);
   }
 }

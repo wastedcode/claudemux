@@ -220,6 +220,67 @@ describe("send() → cursor anchoring", () => {
     expect(await h.send("hello world")).toBe("own-1"); // the user record's id, not "0"
   });
 
+  it("Fix #2: anchors a real cursor when the first flush is LATE (file absent-then-present)", async () => {
+    // The MCP/tool late-first-flush signature: the user record is NOT on disk when
+    // send() returns from paste — the file does not exist yet. It appears after a
+    // few poll cadences (here ~900ms). Today anchorOwnTurn gives up at the 3s/12-poll
+    // window… but the file is absent, so Fix #2's extended budget keeps polling and
+    // anchors the real id instead of DELIVERY_UNCONFIRMED.
+    rmSync(tx); // start with NO transcript file (the absent-but-addressable state)
+    const recording: Backend = {
+      ...noopBackend(),
+      send: async (_ref, payload: SendPayload) => {
+        if (payload.kind === "paste") {
+          // The first flush lands ~900ms after the send — past a couple of polls,
+          // simulating claude deferring the write while the MCP server boots.
+          setTimeout(() => {
+            writeFileSync(tx, `${userRec("own-late", null, payload.text)}\n`);
+          }, 900);
+        }
+      },
+    };
+    const h = makeHandle({
+      backend: recording,
+      agent: agent(),
+      namespace: "claudemux",
+      name: "t",
+      agentSessionId: "id",
+    });
+    expect(await h.send("hello from a tool session")).toBe("own-late"); // real cursor, NOT the sentinel
+  });
+
+  it("Fix #2: a present-from-t0 transcript keeps the ORIGINAL 3s window (extension never engages)", async () => {
+    // The file EXISTS (size 0) but our record never appears — the honest
+    // non-delivery case. The pane shows the WORKING spinner (not the `unknown`
+    // draft), so send() skips the lost-Enter recovery and we isolate the pure
+    // anchor window. Because the file is present, transcriptAddressableButAbsent()
+    // is false and the extended budget never engages: the anchor gives up at the
+    // original 12 polls (3.0s), NOT the extended 24 (6.0s). This is the sharp
+    // zero-blast-radius control for the anchor — a present-file session is
+    // byte-for-byte unchanged.
+    const working: Backend = {
+      ...noopBackend(),
+      capture: async () => "✶ Working… (esc to interrupt)",
+    };
+    const h = makeHandle({
+      backend: working, // never writes a record; pane is `working`, not `unknown`
+      agent: agent(),
+      namespace: "claudemux",
+      name: "t",
+      agentSessionId: "id",
+    });
+    const t0 = Date.now();
+    expect(await h.send("never lands")).toBe(DELIVERY_UNCONFIRMED);
+    const elapsed = Date.now() - t0;
+    // send() carries a fixed paste/baseline-stabilize overhead (~1.5–2s, unchanged
+    // by this fix) plus the anchor window. The base anchor is 12×250=3.0s; the
+    // EXTENDED window would add 12 more polls = +3.0s. Asserting the total stays
+    // well under base+extension proves the extension did NOT engage on a
+    // present-file session — the sharp zero-blast-radius bound for the anchor.
+    expect(elapsed).toBeGreaterThanOrEqual(2_900); // it DID poll the full base window
+    expect(elapsed).toBeLessThan(6_500); // …but NOT the extra 3s of the extended window
+  });
+
   it("returns the DELIVERY_UNCONFIRMED sentinel when no user record appears (not a count)", async () => {
     const h = makeHandle({
       backend: noopBackend(),
